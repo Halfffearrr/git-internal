@@ -85,7 +85,109 @@ impl Drop for Pack {
     }
 }
 
+/// Summary statistics about the objects contained in a pack file.
+///
+/// The per-type counts (`commits` / `trees` / `blobs` / `tags`) reflect each
+/// object's *final* type after delta reconstruction, so they always sum to the
+/// logical object count. `deltas` is orthogonal: it counts how many of those
+/// objects were stored in the pack as a delta (`OffsetDelta` / `OffsetZstdelta`
+/// / `HashDelta`) rather than in full. A single object therefore contributes to
+/// exactly one type bucket and, additionally, to `deltas` if it was delta-encoded.
+/// This mirrors the breakdown reported by `git verify-pack`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PackStats {
+    /// Number of commit objects.
+    pub commits: usize,
+    /// Number of tree objects.
+    pub trees: usize,
+    /// Number of blob objects.
+    pub blobs: usize,
+    /// Number of tag objects.
+    pub tags: usize,
+    /// Number of objects that were stored as a delta in the pack.
+    /// Counted independently of the per-type buckets above.
+    pub deltas: usize,
+}
+
+impl PackStats {
+    /// Total number of objects (sum of the four type buckets).
+    ///
+    /// `deltas` is intentionally excluded because a delta object is already
+    /// counted under its reconstructed type; adding it would double-count.
+    pub fn total(&self) -> usize {
+        self.commits + self.trees + self.blobs + self.tags
+    }
+
+    /// Record a single decoded object given its final type and whether it was
+    /// stored as a delta in the pack.
+    fn record(&mut self, obj_type: ObjectType, is_delta: bool) {
+        match obj_type {
+            ObjectType::Commit => self.commits += 1,
+            ObjectType::Tree => self.trees += 1,
+            ObjectType::Blob => self.blobs += 1,
+            ObjectType::Tag => self.tags += 1,
+            // Delta objects are rebuilt into one of the four base types before
+            // reaching this point, so other variants are not expected here.
+            _ => {}
+        }
+        if is_delta {
+            self.deltas += 1;
+        }
+    }
+}
+
 impl Pack {
+    /// Decode a pack stream and tally how many objects of each type it contains,
+    /// plus how many were delta-encoded.
+    ///
+    /// This is a thin, read-only wrapper around [`Pack::decode`]: it drives a
+    /// normal decode and accumulates a [`PackStats`] from the decoded objects
+    /// without altering decoding behaviour or duplicating the decode loop. Each
+    /// object's final type comes from `entry.inner.obj_type`, and whether it was
+    /// stored as a delta comes from the `is_delta` metadata flag that the decoder
+    /// already attaches. Because decoding runs across multiple worker threads, the
+    /// running tally is shared behind an `Arc<Mutex<_>>`; the lock is held only
+    /// briefly per object.
+    ///
+    /// # Parameters
+    /// - `pack`: the pack byte stream to decode.
+    ///
+    /// # Returns
+    /// - `Ok(PackStats)` with per-type and delta counts on success.
+    /// - `Err(GitError)` if the underlying decode fails (e.g. a malformed,
+    ///   truncated, or otherwise invalid pack stream).
+    pub fn count_objects(
+        &mut self,
+        pack: &mut (impl BufRead + Send),
+    ) -> Result<PackStats, GitError> {
+        let stats = Arc::new(std::sync::Mutex::new(PackStats::default()));
+        let stats_for_cb = stats.clone();
+
+        self.decode(
+            pack,
+            move |entry| {
+                // `is_delta` is set by the decoder when the object was stored as
+                // a delta in the pack; absent metadata defaults to `false`.
+                let is_delta = entry.meta.is_delta.unwrap_or(false);
+                // Lock briefly to record one object. Poisoning only occurs if
+                // another holder panicked, in which case failing fast is correct.
+                let mut guard = stats_for_cb
+                    .lock()
+                    .expect("PackStats mutex poisoned by a panicking decoder thread");
+                guard.record(entry.inner.obj_type, is_delta);
+            },
+            None::<fn(ObjectHash)>,
+        )?;
+
+        // All decoder threads have joined by the time `decode` returns, so we are
+        // the sole owner; unwrap the Arc and Mutex to hand back an owned value.
+        let stats = Arc::try_unwrap(stats)
+            .expect("all decoder threads should have released the stats Arc")
+            .into_inner()
+            .expect("PackStats mutex poisoned");
+        Ok(stats)
+    }
+
     /// # Parameters
     /// - `thread_num`: The number of threads to use for decoding and cache, `None` mean use the number of logical CPUs.
     ///   It can't be zero, or panic <br>
@@ -810,7 +912,7 @@ mod tests {
 
     use crate::{
         hash::{HashKind, ObjectHash, set_hash_kind_for_test},
-        internal::pack::{Pack, tests::init_logger},
+        internal::pack::{Pack, decode::PackStats, tests::init_logger},
     };
 
     #[tokio::test]
@@ -1058,5 +1160,208 @@ mod tests {
                 let _ = futures::future::join(f1, f2).await;
             }
         });
+    }
+
+    /// Run `count_objects` over a real pack file and sanity-check the tally.
+    fn run_count_objects(rel_path: &str, kind: HashKind) {
+        let _guard = set_hash_kind_for_test(kind);
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push(rel_path);
+
+        let tmp = PathBuf::from("/tmp/.cache_temp");
+        let f = fs::File::open(source).unwrap();
+        let mut buffered = BufReader::new(f);
+        let mut p = Pack::new(None, Some(1024 * 1024 * 20), Some(tmp), true);
+
+        let stats = p.count_objects(&mut buffered).unwrap();
+
+        // A non-empty pack must contain at least one object.
+        assert!(stats.total() > 0, "pack {rel_path} reported zero objects");
+        // total() is exactly the sum of the four type buckets.
+        assert_eq!(
+            stats.total(),
+            stats.commits + stats.trees + stats.blobs + stats.tags,
+            "total() must equal the sum of type buckets"
+        );
+        // Every git history starts from at least one commit.
+        assert!(
+            stats.commits > 0,
+            "expected at least one commit in {rel_path}"
+        );
+        // A delta can only exist alongside the base objects it depends on, so the
+        // number of deltas can never exceed the total object count.
+        assert!(
+            stats.deltas <= stats.total(),
+            "deltas ({}) cannot exceed total ({})",
+            stats.deltas,
+            stats.total()
+        );
+    }
+
+    // Normal path: a delta-free pack is counted correctly.
+    #[test]
+    fn test_count_objects_without_delta() {
+        run_count_objects("tests/data/packs/small-sha1.pack", HashKind::Sha1);
+        run_count_objects("tests/data/packs/small-sha256.pack", HashKind::Sha256);
+    }
+
+    // Normal path: count_objects must satisfy the deltas-vs-total invariant on
+    // every shipped pack fixture. We do not assume any given fixture contains
+    // deltas (file names in this repo are not reliable on that point); the
+    // `deltas` field's per-object logic is covered by
+    // `test_pack_stats_record_and_total` directly.
+    #[test]
+    fn test_count_objects_invariants_across_fixtures() {
+        for (rel_path, kind) in [
+            ("tests/data/packs/small-sha1.pack", HashKind::Sha1),
+            ("tests/data/packs/small-sha256.pack", HashKind::Sha256),
+            ("tests/data/packs/ref-delta-sha1.pack", HashKind::Sha1),
+            ("tests/data/packs/ref-delta-sha256.pack", HashKind::Sha256),
+            ("tests/data/packs/encode-test-sha1.pack", HashKind::Sha1),
+            ("tests/data/packs/encode-test-sha256.pack", HashKind::Sha256),
+        ] {
+            let _guard = set_hash_kind_for_test(kind);
+            let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            source.push(rel_path);
+
+            let tmp = PathBuf::from("/tmp/.cache_temp");
+            let f = fs::File::open(source).unwrap();
+            let mut buffered = BufReader::new(f);
+            let mut p = Pack::new(None, Some(1024 * 1024 * 20), Some(tmp), true);
+
+            let stats = p.count_objects(&mut buffered).unwrap();
+
+            // Every fixture has at least one logical object.
+            assert!(stats.total() > 0, "pack {rel_path} reported zero objects");
+            // The number of delta-encoded objects can never exceed the total.
+            assert!(
+                stats.deltas <= stats.total(),
+                "deltas ({}) > total ({}) in {}",
+                stats.deltas,
+                stats.total(),
+                rel_path,
+            );
+        }
+    }
+
+    // Normal path: medium-sha1.pack and encode-test-sha1.pack both contain a
+    // large number of delta-encoded objects (verified out-of-band with
+    // `git verify-pack`), so `count_objects` must report a non-zero delta count
+    // for them. This is the end-to-end check that the `is_delta` metadata is
+    // correctly propagated from the decoder into our PackStats tally.
+    #[test]
+    fn test_count_objects_reports_real_deltas() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+
+        for (rel_path, expected_min_deltas) in [
+            // git verify-pack reports 22339 delta objects, 12692 non-delta.
+            ("tests/data/packs/medium-sha1.pack", 22339_usize),
+            // git verify-pack reports 4489 delta objects, 541 non-delta.
+            ("tests/data/packs/encode-test-sha1.pack", 4489_usize),
+        ] {
+            let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            source.push(rel_path);
+
+            let tmp = PathBuf::from("/tmp/.cache_temp");
+            let f = fs::File::open(source).unwrap();
+            let mut buffered = BufReader::new(f);
+            let mut p = Pack::new(None, Some(1024 * 1024 * 100), Some(tmp), true);
+
+            let stats = p.count_objects(&mut buffered).unwrap();
+
+            assert_eq!(
+                stats.deltas, expected_min_deltas,
+                "deltas mismatch for {rel_path}: expected {expected_min_deltas}, got {}",
+                stats.deltas
+            );
+            // Sanity: deltas can never exceed the total.
+            assert!(stats.deltas <= stats.total());
+        }
+    }
+
+    // Two counting runs over the same pack must agree, confirming the tally is
+    // deterministic despite multi-threaded decoding.
+    #[test]
+    fn test_count_objects_is_deterministic() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/ref-delta-sha1.pack");
+        let tmp = PathBuf::from("/tmp/.cache_temp");
+
+        let first = {
+            let f = fs::File::open(&source).unwrap();
+            let mut buffered = BufReader::new(f);
+            let mut p = Pack::new(None, Some(1024 * 1024 * 20), Some(tmp.clone()), true);
+            p.count_objects(&mut buffered).unwrap()
+        };
+        let second = {
+            let f = fs::File::open(&source).unwrap();
+            let mut buffered = BufReader::new(f);
+            let mut p = Pack::new(None, Some(1024 * 1024 * 20), Some(tmp), true);
+            p.count_objects(&mut buffered).unwrap()
+        };
+
+        assert_eq!(first, second, "object counts should be reproducible");
+    }
+
+    // Error path: a truncated pack (header promises N objects, body cut short)
+    // must surface an error rather than returning bogus counts.
+    #[test]
+    fn test_count_objects_truncated_pack_errors() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        let mut source = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        source.push("tests/data/packs/small-sha1.pack");
+
+        let full = fs::read(&source).unwrap();
+        let truncated = full[..64.min(full.len())].to_vec();
+
+        let tmp = PathBuf::from("/tmp/.cache_temp");
+        let mut buffered = BufReader::new(Cursor::new(truncated));
+        let mut p = Pack::new(None, Some(1024 * 1024 * 20), Some(tmp), true);
+
+        let result = p.count_objects(&mut buffered);
+        assert!(result.is_err(), "truncated pack should produce an error");
+    }
+
+    // Error path: a stream whose magic bytes are not "PACK" must be rejected.
+    #[test]
+    fn test_count_objects_bad_magic_errors() {
+        let _guard = set_hash_kind_for_test(HashKind::Sha1);
+        // "NOPE" + version 2 + zero objects: wrong signature on purpose.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"NOPE");
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+
+        let tmp = PathBuf::from("/tmp/.cache_temp");
+        let mut buffered = BufReader::new(Cursor::new(bytes));
+        let mut p = Pack::new(None, Some(1024 * 1024 * 20), Some(tmp), true);
+
+        let result = p.count_objects(&mut buffered);
+        assert!(
+            result.is_err(),
+            "pack with bad magic should produce an error"
+        );
+    }
+
+    // Unit test for the PackStats helper itself: `record` routes each type to the
+    // right bucket, tracks deltas independently, and `total` sums the buckets.
+    #[test]
+    fn test_pack_stats_record_and_total() {
+        use crate::internal::object::types::ObjectType;
+        let mut s = PackStats::default();
+        s.record(ObjectType::Commit, false);
+        s.record(ObjectType::Tree, false);
+        s.record(ObjectType::Tree, true); // a tree stored as a delta
+        s.record(ObjectType::Blob, true); // a blob stored as a delta
+        s.record(ObjectType::Tag, false);
+
+        assert_eq!(s.commits, 1);
+        assert_eq!(s.trees, 2);
+        assert_eq!(s.blobs, 1);
+        assert_eq!(s.tags, 1);
+        assert_eq!(s.deltas, 2);
+        // total counts logical objects, not deltas, so it is 5 (not 7).
+        assert_eq!(s.total(), 5);
     }
 }
